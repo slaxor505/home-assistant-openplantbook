@@ -13,7 +13,7 @@ The goal of this fork is to stay aligned with Open Plantbook features, keep thin
 ## 📑 Table of Contents
 
 - [🌿 Founder-Edition of OpenPlantbook Integration for Home Assistant](#-founder-edition-of-openplantbook-integration-for-home-assistant)
-  - [🆕 What's New](#-whats-new-in-version-1711)
+  - [🆕 What's New](#-whats-new-in-version-1821)
   - [📦 Installation](#-installation)
   - [🔧 Setup](#-setup)
   - [⚙️ Configuration Options](#️-configuration-options)
@@ -25,6 +25,16 @@ The goal of this fork is to stay aligned with Open Plantbook features, keep thin
   - [📡 Actions (Service Calls)](#-actions-service-calls)
 
 ---
+
+## 🆕 What's New in version 1.8.2.1
+
+Synced with [upstream v1.8.2](https://github.com/Olen/home-assistant-openplantbook/releases/tag/v1.8.2):
+
+- **Upload health entities** — **Upload problem**, **Upload status** and **Last upload** show how uploads are going, with automation triggers and a ready-made blueprint. See [Upload health](#upload-health). They work alongside this fork's [🔔 Sensors Monitoring](#-sensors-monitoring) notifications.
+- **Renamed plants upload again** — renaming a plant device in Home Assistant used to silently stop its uploads. Renamed plants now upload, and warnings show the name you gave them.
+- **Safer image download** — only `https` links to real JPEG/PNG/WebP images (max 10 MB, no redirects) are saved, and the image folder is created if missing. A failed download keeps the remote image URL.
+- **More reliable `get`** — a failed or cancelled request no longer blocks later requests for the same species.
+- **Install via HACS custom repository** — see [📦 Installation](#-installation).
 
 ## 🆕 What's New in version 1.7.1.1
 
@@ -68,19 +78,26 @@ Synced through [upstream v1.7.1](https://github.com/Olen/home-assistant-openplan
 
 ## 📦 Installation
 
-### Via HACS *(recommended)*
+### Via HACS custom repository *(recommended)*
 
-This integration is available in the **default HACS store** — no custom repository needed.
+This Founder-Edition is installed in HACS as a **custom repository** (it is not in the default HACS store).
 
 1. Open **HACS** in Home Assistant
-2. Search for **OpenPlantbook** and open its card
-3. Click **Download**
-4. Restart Home Assistant
+2. Click the **⋮** menu (top right) → **Custom repositories**
+3. Paste `https://github.com/slaxor505/home-assistant-openplantbook`, choose type **Integration**, and click **Add**
+4. Search for **OpenPlantbook-FE** and open its card
+5. Click **Download**
+6. Restart Home Assistant
+
+Or click this button to open the add dialog directly:
 
 [![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=slaxor505&repository=home-assistant-openplantbook&category=integration)
 
+> [!WARNING]
+> **Switching from the default-store OpenPlantbook:** both versions use the same integration ID (`openplantbook`), so only one can be installed. In HACS, open the **OpenPlantbook** card → **⋮** → **Remove**, then follow the steps above and restart. Your settings are kept. Do **not** delete the integration under **Settings → Devices & Services**, or you will have to set it up again.
+
 > [!TIP]
-> To install a pre-release (e.g. a `-beta` version), open the OpenPlantbook card in HACS, click the three-dot menu, and enable **Show beta versions** before downloading.
+> To install a pre-release (e.g. a `-beta` version), open the **OpenPlantbook-FE** card in HACS, click the three-dot menu, and enable **Show beta versions** before downloading.
 
 ### Manual Installation
 
@@ -125,6 +142,37 @@ When enabled, the integration periodically (once a day) uploads sensor data from
 - Go to **Settings** → **Devices & Services** → **OpenPlantbook** → **Configure**.
 - Enable **Upload plant sensor data**.
 - Enable **Plant-sensors monitoring notifications** to surface stale-sensor warnings as HA notifications (requires upload to be enabled).
+
+#### Upload health
+
+Three diagnostic entities on the **OpenPlantbook** device show how uploads are going:
+
+- **Upload problem** (binary sensor): on while uploads need attention - the latest upload failed or hit the rate limit, no data has reached OpenPlantbook for 3 days, or a plant cannot be registered. Its attributes say why (`reason`: `failed`, `rate_limited`, `overdue` or `plants_failed`) and list the plants that cannot be registered. A plant stays on that list until it registers again. The sensor is unavailable while uploading is off.
+- **Upload status**: how the latest run went - `uploaded`, `nothing_new`, `failed`, `rate_limited`, or `disabled` when uploading is off - with the time of the run, the plants that could not be registered, and the error.
+- **Last upload**: when data last reached OpenPlantbook, from a successful run or from OpenPlantbook's own record.
+
+On Home Assistant 2026.7 or later there are triggers for automations: `openplantbook.upload_problem_started` and `openplantbook.upload_problem_cleared`, which fire when **Upload problem** turns on and off. On older versions, use a state trigger on that sensor.
+
+The triggers fire when the sensor changes from off to on (or back). A problem that begins while Home Assistant is down, or that is already there when you turn uploading back on, shows on the sensor but does not fire them. To be told about it after a restart, check the sensor when Home Assistant starts:
+
+```yaml
+triggers:
+  - trigger: homeassistant
+    event: start
+conditions:
+  - condition: state
+    entity_id: binary_sensor.openplantbook_upload_problem
+    state: "on"
+actions:
+  - action: notify.mobile_app_phone
+    data:
+      message: "OpenPlantbook uploads need attention"
+```
+
+The **OpenPlantbook upload problem** blueprint uses both - pick what should happen, such as a notification: [![Import blueprint](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fslaxor505%2Fhome-assistant-openplantbook%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fopenplantbook%2Fupload_problem.yaml)
+
+> [!NOTE]
+> Upload health (entities, for dashboards and automations) and Sensors Monitoring (notifications, below) work side by side. Both flag uploads that stopped for more than 3 days: the **Upload problem** sensor with reason `overdue`, and the *No Recent Upload* notification.
 
 ### 🔔 Sensors Monitoring
 

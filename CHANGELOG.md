@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.8.2.1] — 2026-12-01
+
+### Added (from upstream v1.8.0–v1.8.2)
+
+- **Upload health**: diagnostic entities on the OpenPlantbook device — **Upload problem** (binary sensor; reason `failed`, `rate_limited`, `overdue` or `plants_failed`), **Upload status** and **Last upload** — plus `openplantbook.upload_problem_started` / `upload_problem_cleared` automation triggers (HA 2026.7+) and an "OpenPlantbook upload problem" blueprint (source URL points to this fork).
+- **Image download hardening**: only `https` links to `.jpg/.jpeg/.png/.webp`, no redirects, image content type only, 10 MB limit, timeouts/client errors handled, image folder created if missing, remote URL kept when a download fails.
+
+### Changed
+
+- **Renamed plants are uploaded** (upstream PR #103, cherry-picked): the uploader no longer skips plant devices renamed by the user (`name_by_user`). Investigation found no technical or privacy reason for the old filter: devices are identified by device ID, and names are never sent to OpenPlantbook. Previously skipped plants resume uploading on the same OpenPlantbook plant instance, with a one-time catch-up of up to 7 days.
+- **Renamed plant names in warnings**: sensor warnings, notifications and the upload entities now show the user's name for a renamed plant (`name_by_user`), not the original one.
+- **`get` placeholder cleanup** (from upstream): any error or cancellation clears the in-flight cache placeholder. Replaces the fork's own safety net, which covered fewer cases.
+- **Installation docs**: README now describes installing via a HACS **custom repository** (default HACS store listing is pending), including how to switch from the default-store OpenPlantbook without losing settings.
+- Fork tests updated for the new upload entities (account ID on the entry), HA's standard config-entry setup, and the new image download.
+- Version `1.8.2.1-beta1`. Minimum Home Assistant stays **2025.8** (upstream's next release will require 2026.8; this fork has not adopted that yet).
+
+### Fork-only features kept
+
+- Sensor monitoring notifications (`notify_upload_warnings`), stale/missing sensor detection, "No Recent Upload" / "Never Uploaded" notifications, extra conductivity units, one-off info message, `image PermissionError` handling, repository identity and the `OpenPlantbook-FE` HACS name.
+
+### Upgrade notes
+
+- Plants you renamed in Home Assistant will start uploading again (only if sensor upload is enabled).
+- The "No Recent Upload" notification and the **Upload problem** sensor's `overdue` reason both flag uploads stopped for over 3 days — one as a notification, one as an entity for automations.
+
 ## [1.7.1.1] — 2026-11-06
 
 ### Added (from upstream v1.7.1)

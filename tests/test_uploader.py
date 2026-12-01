@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import homeassistant.util.dt as dt_util
 import pytest
 from homeassistant.const import (
+    CONF_CLIENT_ID,
     LIGHT_LUX,
     PERCENTAGE,
     UnitOfConductivity,
@@ -21,6 +22,7 @@ import custom_components.openplantbook.uploader as uploader
 from custom_components.openplantbook.const import ATTR_API, DOMAIN, FLOW_NOTIFY_WARNINGS
 from custom_components.openplantbook.uploader import (
     PLANT_DOMAIN,
+    _device_name,
     _plant_devices,
     get_supported_state_value,
     plant_data_upload,
@@ -450,6 +452,16 @@ async def test_plant_devices_selects_plant_integration_devices(
     assert {d.id for d in _plant_devices(hass)} == {plant.id, renamed.id}
 
 
+def test_device_name_prefers_the_users_name() -> None:
+    """Warnings and upload entities show a renamed plant under its new name."""
+    device = Mock(name_by_user=None)
+    device.name = "Monstera"
+    assert _device_name(device) == "Monstera"
+
+    device.name_by_user = "Living room monstera"
+    assert _device_name(device) == "Living room monstera"
+
+
 @pytest.mark.asyncio
 async def test_async_setup_upload_schedule_random_time():
     hass = Mock()
@@ -703,7 +715,9 @@ async def test_plant_data_upload_warns_when_sensor_last_update_is_stale_via_fall
         ),
         patch("homeassistant.util.dt.now", return_value=now),
     ):
-        await plant_data_upload(env.hass, Mock(options={}))
+        await plant_data_upload(
+            env.hass, Mock(options={}, data={CONF_CLIENT_ID: "client"})
+        )
 
     assert "sensor.temp" in caplog.text
     assert "stale data" in caplog.text
@@ -762,7 +776,9 @@ async def test_plant_data_upload_does_not_warn_when_sensor_is_fresh(
         ),
         patch("homeassistant.util.dt.now", return_value=now),
     ):
-        await plant_data_upload(env.hass, Mock(options={}))
+        await plant_data_upload(
+            env.hass, Mock(options={}, data={CONF_CLIENT_ID: "client"})
+        )
 
     assert not any(record.levelname == "WARNING" for record in caplog.records)
 
@@ -821,7 +837,9 @@ async def test_plant_data_upload_warns_when_stale_state_is_seen_in_history(
         ),
         patch("homeassistant.util.dt.now", return_value=now),
     ):
-        await plant_data_upload(env.hass, Mock(options={}))
+        await plant_data_upload(
+            env.hass, Mock(options={}, data={CONF_CLIENT_ID: "client"})
+        )
 
     assert "sensor.temp" in caplog.text
     assert "stale data" in caplog.text
@@ -876,7 +894,10 @@ async def test_notification_stale_sensor_enabled(mock_upload_env):
         ),
         patch("homeassistant.util.dt.now", return_value=now),
     ):
-        await plant_data_upload(env.hass, Mock(options={FLOW_NOTIFY_WARNINGS: True}))
+        await plant_data_upload(
+            env.hass,
+            Mock(options={FLOW_NOTIFY_WARNINGS: True}, data={CONF_CLIENT_ID: "client"}),
+        )
 
     env.hass.services.async_call.assert_called()
     calls = env.hass.services.async_call.call_args_list
@@ -955,7 +976,10 @@ async def test_notification_combines_multiple_sensors(mock_upload_env):
         ),
         patch("homeassistant.util.dt.now", return_value=now),
     ):
-        await plant_data_upload(env.hass, Mock(options={FLOW_NOTIFY_WARNINGS: True}))
+        await plant_data_upload(
+            env.hass,
+            Mock(options={FLOW_NOTIFY_WARNINGS: True}, data={CONF_CLIENT_ID: "client"}),
+        )
 
     calls = env.hass.services.async_call.call_args_list
     notification_calls = [
@@ -994,7 +1018,12 @@ async def test_notification_disabled(mock_upload_env):
         ),
         patch("homeassistant.util.dt.now", return_value=now),
     ):
-        await plant_data_upload(env.hass, Mock(options={FLOW_NOTIFY_WARNINGS: False}))
+        await plant_data_upload(
+            env.hass,
+            Mock(
+                options={FLOW_NOTIFY_WARNINGS: False}, data={CONF_CLIENT_ID: "client"}
+            ),
+        )
 
     if env.hass.services.async_call.called:
         calls = env.hass.services.async_call.call_args_list
@@ -1097,7 +1126,9 @@ async def test_plant_data_upload_warns_when_one_sensor_has_only_unavailable_unkn
         ),
         patch("homeassistant.util.dt.now", return_value=now),
     ):
-        await plant_data_upload(env.hass, Mock(options={}))
+        await plant_data_upload(
+            env.hass, Mock(options={}, data={CONF_CLIENT_ID: "client"})
+        )
 
     # Verify warning is logged about the stale moisture sensor
     assert "sensor.moisture" in caplog.text
@@ -1186,7 +1217,10 @@ async def test_notification_missing_sensor_data_enabled(mock_upload_env, caplog)
         ),
         patch("homeassistant.util.dt.now", return_value=now),
     ):
-        await plant_data_upload(env.hass, Mock(options={FLOW_NOTIFY_WARNINGS: True}))
+        await plant_data_upload(
+            env.hass,
+            Mock(options={FLOW_NOTIFY_WARNINGS: True}, data={CONF_CLIENT_ID: "client"}),
+        )
 
     assert "sensor.moisture" in caplog.text
     assert "has no valid data" in caplog.text

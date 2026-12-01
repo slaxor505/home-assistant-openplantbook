@@ -10,7 +10,7 @@ This is a custom Home Assistant integration that connects HA to [OpenPlantbook](
 
 - Integration path in this repo: `custom_components/openplantbook/`
 - Domain: `openplantbook`
-- Distributed via HACS (recommended) or manual copy to `<config>/custom_components/openplantbook/`
+- Distributed via HACS **custom repository** `https://github.com/slaxor505/home-assistant-openplantbook` (recommended; shown as "OpenPlantbook-FE") or manual copy to `<config>/custom_components/openplantbook/`. Shares the `openplantbook` domain with upstream, so only one of the two can be installed.
 - Declares HA dependencies on `history` and `recorder` (do not disable)
 
 Key source files:
@@ -83,8 +83,9 @@ service_data:
 3. Optional options:
    - Upload sensor data — requires the sister "Home Assistant Plant" integration.
    - Location sharing (country/coordinates) — only with explicit user consent.
-   - Image auto-download path — must exist and be writable; under `/config/www/...` to be served via `/local/...`.
+   - Image auto-download path — must be writable (created if missing); under `/config/www/...` to be served via `/local/...`. Only `https` JPEG/PNG/WebP images up to 10 MB are saved.
 4. `history` and `recorder` are enabled.
+5. When uploads are on, check the **Upload problem** / **Upload status** / **Last upload** diagnostic entities on the OpenPlantbook device.
 
 ---
 
