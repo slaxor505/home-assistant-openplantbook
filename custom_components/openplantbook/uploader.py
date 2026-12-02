@@ -1,5 +1,6 @@
 import logging
 import random
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -11,6 +12,7 @@ from homeassistant.components.recorder.history import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
+    CONF_CLIENT_ID,
     LIGHT_LUX,
     PERCENTAGE,
     UnitOfConductivity,
@@ -37,7 +39,17 @@ from .const import (
     OPB_MEASUREMENTS_TO_UPLOAD,
 )
 from .plantbook_exception import OpenPlantbookException
+from .upload_health import (
+    STATUS_FAILED,
+    STATUS_RATE_LIMITED,
+    UploadRun,
+    announce_run,
+    announce_schedule,
+    classify_run,
+    newest,
+)
 
+PLANT_DOMAIN = "plant"
 UPLOAD_TIME_INTERVAL = timedelta(days=1)
 UPLOAD_WAIT_AFTER_RESTART = timedelta(hours=4)
 STALE_SENSOR_DATA_MAX_AGE = timedelta(hours=24)
@@ -146,15 +158,20 @@ def get_supported_state_value(state) -> tuple:
 
 def _register_plant_sensor_warning(
     warning_dict: dict[str, dict[str, Any]],
-    plant_name: str,
+    device_id: str,
+    plant_name: str | None,
     opb_latest: datetime | None,
     opb_age: timedelta | None,
     sensor_line: str,
 ) -> None:
-    """Add a sensor warning line to the grouped warning dict for a plant."""
+    """Add a sensor warning line to the grouped warning dict for a plant.
+
+    Grouped by device id, so two plants with the same name stay separate.
+    """
     plant_warning = warning_dict.setdefault(
-        plant_name,
+        device_id,
         {
+            "name": plant_name,
             "opb_latest": opb_latest,
             "opb_age": opb_age,
             "sensors": [],
@@ -184,8 +201,94 @@ async def _warn_and_notify(
         )
 
 
+def _parse_latest_data(value: str | None) -> datetime | None:
+    """OpenPlantbook's latest_data as UTC, None if empty; ValueError if unreadable."""
+    if not value:
+        return None
+    parsed = dt_util.parse_datetime(value)
+    if parsed is None:
+        raise ValueError(f"Unreadable latest_data: {value!r}")
+    return parsed.astimezone(dt.UTC)
+
+
+def _device_name(device: device_registry.DeviceEntry) -> str | None:
+    """The plant's name as the user sees it: their own name if they renamed it."""
+    return device.name_by_user or device.name
+
+
+def _plant_devices(hass: HomeAssistant) -> list[device_registry.DeviceEntry]:
+    """Return the plant integration's devices."""
+    device_reg = device_registry.async_get(hass)
+    return [
+        device
+        for entry in hass.config_entries.async_entries(PLANT_DOMAIN)
+        for device in device_registry.async_entries_for_config_entry(
+            device_reg, entry.entry_id
+        )
+    ]
+
+
+@dataclass
+class _RunTally:
+    """What one upload run did, for classifying its outcome."""
+
+    account: str
+    plants_total: int = 0
+    # Plant device id -> name
+    failed_plants: dict[str, str] = field(default_factory=dict)
+    registered_plants: set[str] = field(default_factory=set)
+    errors: list[str] = field(default_factory=list)
+    cloud_latest: datetime | None = None
+    sent: bool = False
+    accepted: bool = False
+
+    def run(self, status: str, extra_error: str | None = None) -> UploadRun:
+        """The run as the upload entities see it."""
+        errors = [*self.errors, extra_error] if extra_error else self.errors
+        return UploadRun(
+            account=self.account,
+            status=status,
+            finished=dt_util.utcnow(),
+            cloud_latest=self.cloud_latest,
+            failed_plants=dict(self.failed_plants),
+            registered_plants=set(self.registered_plants),
+            error=_joined(errors),
+        )
+
+
 async def plant_data_upload(
     hass: HomeAssistant, entry: ConfigEntry, call=None
+) -> dict[str, Any] | None:
+    """Upload new plant-sensor data, and tell the upload entities how it went."""
+    tally = _RunTally(account=entry.data[CONF_CLIENT_ID])
+    try:
+        result = await _plant_data_upload(hass, entry, call, tally)
+    except RateLimitError:
+        announce_run(
+            hass,
+            tally.run(STATUS_RATE_LIMITED, "OpenPlantbook API rate limit exceeded"),
+        )
+        raise
+    except Exception as err:
+        announce_run(hass, tally.run(STATUS_FAILED, str(err)))
+        raise
+    status = classify_run(
+        plants_total=tally.plants_total,
+        plants_failed=len(tally.failed_plants),
+        sent=tally.sent,
+        accepted=tally.accepted,
+    )
+    announce_run(hass, tally.run(status))
+    return result
+
+
+def _joined(errors: list[str]) -> str | None:
+    """The distinct errors of a run, in the order they happened."""
+    return "; ".join(dict.fromkeys(errors)) or None
+
+
+async def _plant_data_upload(
+    hass: HomeAssistant, entry: ConfigEntry, call, tally: _RunTally
 ) -> dict[str, Any] | None:
     if DOMAIN not in hass.data:
         raise OpenPlantbookException("no data found for domain %s", DOMAIN)
@@ -205,16 +308,7 @@ async def plant_data_upload(
         location["lon"] = hass.config.longitude
         location["lat"] = hass.config.latitude
 
-    # Get entity ids for plant devices.
-    device_reg = device_registry.async_get(hass)
-    # device_reg_i = device_registry.DeviceRegistryItems()
-    # devices = device_registry.async_get_device(hass)
-
-    plant_devices = []
-    # Looking for Plant-component's devices
-    for d in device_reg.devices.data.values():
-        if "plant" in str(d.identifiers) and d.name_by_user is None:
-            plant_devices.append(d)
+    plant_devices = _plant_devices(hass)
 
     entity_reg = entity_registry.async_get(hass)
     jts_doc = JtsDocument()
@@ -235,7 +329,7 @@ async def plant_data_upload(
         plant_device_state = None
         plant_entity_id = None
         for plant_entry in plant_sensors_entries:
-            if plant_entry.domain == "plant":
+            if plant_entry.domain == PLANT_DOMAIN:
                 plant_entity_id = plant_entry.entity_id
 
                 # Get OPB component's config state
@@ -246,7 +340,7 @@ async def plant_data_upload(
         if not plant_device_state or not plant_entity_id:
             _LOGGER.error(
                 "Unable to query because Config-state is not found for Plant-device %s - %s",
-                i.name,
+                _device_name(i),
                 i.model,
             )
             continue
@@ -268,6 +362,7 @@ async def plant_data_upload(
         plant_instance_id = i.id
 
         # Registering Plant-instance
+        tally.plants_total += 1
         reg_map = {plant_instance_id: opb_pid}
         _LOGGER.debug("Registering Plant-instance: %s", reg_map)
 
@@ -338,6 +433,8 @@ async def plant_data_upload(
                 reg_map,
                 caught_exception,
             )
+            tally.failed_plants[i.id] = _device_name(i)
+            tally.errors.append(str(caught_exception))
             continue
 
         # Some SDK/network errors may be logged internally and result in `None` here.
@@ -347,30 +444,34 @@ async def plant_data_upload(
                 "Unable to register Plant-instance %s: API returned no response (check credentials/token)",
                 reg_map,
             )
+            tally.failed_plants[i.id] = _device_name(i)
+            tally.errors.append("OpenPlantbook returned no response")
             continue
 
         # Error out if unexpected response has been received
         try:
             # Get OpenPlantbook generated ID for the Plant-instance
             custom_id = res[0]["id"]
-            # Keep track of the latest upload info to use in the warning logic
-            latest_data_opb_response = res[0].get("latest_data")
-            if latest_data_opb_response:
-                latest_data_opb_response = dt_util.parse_datetime(
-                    latest_data_opb_response
-                ).astimezone(dt.UTC)
-                opb_data_age = now_utc - latest_data_opb_response
-            else:
-                opb_data_age = None
+            # Keep track of the latest upload info to use in the warning logic.
+            # An unreadable value raises ValueError: only this plant is skipped.
+            latest_data_opb_response = _parse_latest_data(res[0].get("latest_data"))
+            opb_data_age = (
+                now_utc - latest_data_opb_response if latest_data_opb_response else None
+            )
 
         except (KeyError, IndexError, TypeError, ValueError):
             _LOGGER.exception(
                 "Cannot parse OpenPlantbook API PlantInstance endpoint response: %s",
                 res,
             )
+            tally.failed_plants[i.id] = _device_name(i)
+            tally.errors.append("Unexpected response from OpenPlantbook")
             continue
+        tally.registered_plants.add(i.id)
 
         _LOGGER.debug("Registration is successful with response: %s", res)
+        if isinstance(latest_data_opb_response, datetime):
+            tally.cloud_latest = newest(tally.cloud_latest, latest_data_opb_response)
 
         query_period_end_timestamp = now_utc
 
@@ -530,7 +631,7 @@ async def plant_data_upload(
                     if sensor_data_age > STALE_SENSOR_DATA_MAX_AGE:
                         warning_msg = (
                             f"Plant sensor '{sensor_entry.entity_id}' ({sensor_entry.original_device_class}) "
-                            f"for plant '{i.name}' has stale data: last updated "
+                            f"for plant '{_device_name(i)}' has stale data: last updated "
                             f"{dt_util.as_local(sensor_latest_queried_utc).replace(microsecond=0)} ({sensor_data_age.days} days ago). "
                             f"OpenPlantbook latest_data for this plant instance is "
                             f"{dt_util.as_local(latest_data_opb_response).replace(microsecond=0) if isinstance(latest_data_opb_response, datetime) else 'unknown'} "
@@ -548,7 +649,8 @@ async def plant_data_upload(
 
                             _register_plant_sensor_warning(
                                 stale_sensor_warning_msgs,
-                                i.name,
+                                i.id,
+                                _device_name(i),
                                 latest_data_opb_response,
                                 opb_data_age,
                                 f"{sensor_entry.entity_id} ({sensor_entry.original_device_class}) "
@@ -557,7 +659,7 @@ async def plant_data_upload(
                 else:
                     warning_msg = (
                         f"Plant sensor '{sensor_entry.entity_id}' ({sensor_entry.original_device_class}) "
-                        f"for plant '{i.name}' has no valid data (all recent states unknown/unavailable) and "
+                        f"for plant '{_device_name(i)}' has no valid data (all recent states unknown/unavailable) and "
                         "no last known valid state could be determined. "
                         f"OpenPlantbook latest data for this plant instance is "
                         f"{dt_util.as_local(latest_data_opb_response).replace(microsecond=0) if isinstance(latest_data_opb_response, datetime) else 'unknown'} "
@@ -568,7 +670,8 @@ async def plant_data_upload(
                     if entry.options.get(FLOW_NOTIFY_WARNINGS, False):
                         _register_plant_sensor_warning(
                             missing_sensor_warning_msgs,
-                            i.name,
+                            i.id,
+                            _device_name(i),
                             latest_data_opb_response,
                             opb_data_age,
                             f"{sensor_entry.entity_id} ({sensor_entry.original_device_class})",
@@ -597,11 +700,13 @@ async def plant_data_upload(
 
         def format_grouped_warnings(groups: dict[str, dict[str, Any]]) -> str:
             lines: list[str] = []
-            for plant_name, warning in groups.items():
+            for warning in groups.values():
                 opb_latest = format_opb_latest(
                     warning.get("opb_latest"), warning.get("opb_age")
                 )
-                lines.append(f"- {plant_name} • OPB Cloud latest data: {opb_latest}")
+                lines.append(
+                    f"- {warning.get('name')} • OPB Cloud latest data: {opb_latest}"
+                )
                 for sensor_line in warning.get("sensors", []):
                     lines.append(f"  - {sensor_line}")
             return "\n".join(lines)
@@ -639,9 +744,11 @@ async def plant_data_upload(
     if len(jts_doc) > 0:
         _LOGGER.debug("Payload to upload: %s", jts_doc.toJSONString())
         _LOGGER.debug("Calling OPB SDK to upload data")
+        tally.sent = True
         res = await hass.data[DOMAIN][ATTR_API].async_plant_data_upload(
             jts_doc, dry_run=False
         )
+        tally.accepted = bool(res)
         _LOGGER.info(
             "Uploading data from %s sensors was %s",
             len(jts_doc),
@@ -667,24 +774,39 @@ async def plant_data_upload(
                 "OpenPlantbook: No Recent Upload",
                 "openplantbook_no_recent_upload",
             )
-    else:
-        # no latest_data in the OPB API indicates that the data has never been uploaded successfully for the plant
-        if now_utc.weekday() == 6:
-            warning_msg = (
-                "Plants sensors data has never been uploaded successfully. "
-                "This may indicate a problem with Plant sensors or this integration. "
-                "Please enable OpenPlantbook integration's debug logging for more information. "
-                "You may report this issue via GitHub or support@plantbook.io attaching the debug log if you believe it is a bug."
-            )
-            await _warn_and_notify(
-                hass,
-                entry,
-                warning_msg,
-                "OpenPlantbook: Never Uploaded",
-                "openplantbook_never_uploaded",
-            )
+    # Plants registered fine, and none has latest_data in OPB: their data has
+    # never been uploaded. (No registered plants = an outage or no plants,
+    # which says nothing about upload history.)
+    elif tally.registered_plants and now_utc.weekday() == 6:
+        warning_msg = (
+            "Plants sensors data has never been uploaded successfully. "
+            "This may indicate a problem with Plant sensors or this integration. "
+            "Please enable OpenPlantbook integration's debug logging for more information. "
+            "You may report this issue via GitHub or support@plantbook.io attaching the debug log if you believe it is a bug."
+        )
+        await _warn_and_notify(
+            hass,
+            entry,
+            warning_msg,
+            "OpenPlantbook: Never Uploaded",
+            "openplantbook_never_uploaded",
+        )
 
     return None
+
+
+UPLOAD_STARTUP_TIMER = "remove_upload_startup"
+UPLOAD_DAILY_TIMER = "remove_upload_listener"
+
+
+@callback
+def _cancel_upload_schedule(hass: HomeAssistant) -> None:
+    """Cancel the after-start and the daily upload timers, if any."""
+    domain_data = hass.data.get(DOMAIN, {})
+    for key in (UPLOAD_STARTUP_TIMER, UPLOAD_DAILY_TIMER):
+        if cancel := domain_data.get(key):
+            cancel()
+            domain_data[key] = None
 
 
 async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -694,6 +816,10 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
 
     async def upload_data(now: datetime) -> None:
         # now = dt_util.as_local(now)
+        # A timer can still fire after uploads were turned off; never upload then
+        if not entry.options.get(FLOW_UPLOAD_DATA):
+            _LOGGER.debug("Plant-sensors data upload is disabled; skipping run")
+            return
         _LOGGER.info("Plant-sensors data upload initiated")
         try:
             await plant_data_upload(hass, entry)
@@ -701,6 +827,10 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
             _LOGGER.warning(
                 "Rate limit reached during scheduled upload; skipping until next scheduled run"
             )
+
+    # Options can change while timers are running: start from a clean slate so
+    # disabling stops every timer and re-enabling never adds a second one.
+    _cancel_upload_schedule(hass)
 
     # Check if upload is enabled via OptionFlow
     upload_sensors = entry.options.get(FLOW_UPLOAD_DATA)
@@ -711,7 +841,7 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
         def start_schedule(_event: Event | None = None) -> None:
             """Start the send schedule after the started event."""
             # Wait UPLOAD_WAIT_AFTER_RESTART min after started to upload 1st batch
-            async_call_later(
+            remove_upload_startup = async_call_later(
                 hass,
                 UPLOAD_WAIT_AFTER_RESTART,
                 HassJob(
@@ -720,7 +850,10 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
                     cancel_on_shutdown=True,
                 ),
             )
+            hass.data[DOMAIN][UPLOAD_STARTUP_TIMER] = remove_upload_startup
+            entry.async_on_unload(remove_upload_startup)
 
+            # Daily upload at a randomized time (stable per config entry)
             random_seconds = random.Random(entry.entry_id).randrange(
                 int(UPLOAD_TIME_INTERVAL.total_seconds())
             )
@@ -740,7 +873,7 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
                 minute=minute,
                 second=second,
             )
-            hass.data[DOMAIN]["remove_upload_listener"] = remove_upload_listener
+            hass.data[DOMAIN][UPLOAD_DAILY_TIMER] = remove_upload_listener
             entry.async_on_unload(remove_upload_listener)
 
         start_schedule(None)
@@ -749,9 +882,7 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
     else:
         _LOGGER.info("Plant-sensors data upload schedule is disabled")
 
-        if hass.data[DOMAIN].get("remove_upload_listener"):
-            hass.data[DOMAIN]["remove_upload_listener"]()
-            hass.data[DOMAIN]["remove_upload_listener"] = None
+    announce_schedule(hass)
 
 
 # class Plant_data_uploader:

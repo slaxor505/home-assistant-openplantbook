@@ -1,5 +1,74 @@
 # Changelog
 
+## [1.8.2.1] — 2026-12-01
+
+### Added (from upstream v1.8.0–v1.8.2)
+
+- **Upload health**: diagnostic entities on the OpenPlantbook device — **Upload problem** (binary sensor; reason `failed`, `rate_limited`, `overdue` or `plants_failed`), **Upload status** and **Last upload** — plus `openplantbook.upload_problem_started` / `upload_problem_cleared` automation triggers (HA 2026.7+) and an "OpenPlantbook upload problem" blueprint (source URL points to this fork).
+- **Image download hardening**: only `https` links to `.jpg/.jpeg/.png/.webp`, no redirects, image content type only, 10 MB limit, timeouts/client errors handled, image folder created if missing, remote URL kept when a download fails.
+
+### Changed
+
+- **Renamed plants are uploaded** (upstream PR #103, cherry-picked): the uploader no longer skips plant devices renamed by the user (`name_by_user`). Investigation found no technical or privacy reason for the old filter: devices are identified by device ID, and names are never sent to OpenPlantbook. Previously skipped plants resume uploading on the same OpenPlantbook plant instance, with a one-time catch-up of up to 7 days.
+- **Renamed plant names in warnings**: sensor warnings, notifications and the upload entities now show the user's name for a renamed plant (`name_by_user`), not the original one.
+- **`get` placeholder cleanup** (from upstream): any error or cancellation clears the in-flight cache placeholder. Replaces the fork's own safety net, which covered fewer cases.
+- **Installation docs**: README now describes installing via a HACS **custom repository** (default HACS store listing is pending), including how to switch from the default-store OpenPlantbook without losing settings.
+- Fork tests updated for the new upload entities (account ID on the entry), HA's standard config-entry setup, and the new image download.
+- Version `1.8.2.1-beta1`. Minimum Home Assistant stays **2025.8** (upstream's next release will require 2026.8; this fork has not adopted that yet).
+
+### Fixed (from Codex review)
+
+- **Uploads stop when turned off**: disabling uploads now also cancels the 4-hour after-start timer, saving options no longer stacks a second daily timer, and a timer that still fires skips the upload when the option is off. (Also present upstream.)
+- **`get` after an empty answer**: when OpenPlantbook returns nothing, the in-flight placeholder is removed, so the next request reaches the API instead of timing out. (Regression from this merge; upstream was fine.)
+- **Unreadable `latest_data`**: a malformed timestamp from OpenPlantbook now fails only that plant (shown on the Upload problem sensor) instead of aborting the whole upload run. (Also present upstream.)
+- **Image save errors**: any file-system error (e.g. disk full), not only permission errors, keeps the remote image URL, removes the partial file and still creates the species entity. (Also present upstream.)
+- **Same-named plants**: sensor warnings are grouped per device, so two plants called the same name are listed separately with their own cloud timestamps.
+- **"Never Uploaded" false alarm**: no longer sent on Sundays when every plant failed to register (e.g. an API outage or bad credentials); it now needs OpenPlantbook to confirm the plants have no upload history.
+
+### Fork-only features kept
+
+- Sensor monitoring notifications (`notify_upload_warnings`), stale/missing sensor detection, "No Recent Upload" / "Never Uploaded" notifications, extra conductivity units, one-off info message, `image PermissionError` handling, repository identity and the `OpenPlantbook-FE` HACS name.
+
+### Upgrade notes
+
+- Plants you renamed in Home Assistant will start uploading again (only if sensor upload is enabled).
+- The "No Recent Upload" notification and the **Upload problem** sensor's `overdue` reason both flag uploads stopped for over 3 days — one as a notification, one as an entity for automations.
+
+## [1.7.1.1] — 2026-11-06
+
+### Added (from upstream v1.7.1)
+
+- Local integration icons and logos, including high-resolution versions.
+
+### Changed
+
+- Synced with upstream main through `812a2d3`, including v1.7.1 and subsequent CI updates.
+- Upstream CI now installs the matching official `pytest-homeassistant` package from PyPI. Fork tests use the shared compatibility helper for both supported test packages.
+- Release automation only publishes after successful CI on a push to this repository.
+- Preserved the fork's upload warnings, sensor monitoring, conductivity-unit support, and repository identity. The integration version is `1.7.1.1-beta1` while awaiting release validation.
+
+## [1.7.0.1] — 2026-11-02
+
+### Added (from upstream v1.7.0)
+
+- **Reauth and reconfigure flows**: when the API rejects the stored credentials, Home Assistant starts a re-authentication flow automatically. Credentials can also be changed from the entry's **Reconfigure** menu, without deleting the integration.
+- **Manifest category**: `garden_plants` integration category.
+- **Docs/tooling**: `CONTRIBUTING.md`, `docs/openplantbook-api-reference.md`, `.gitattributes` (LF line endings), native GitHub release notes config, CI testing against the newest HA and HA betas (incl. the official `pytest-home-assistant` package).
+
+### Changed (from upstream v1.7.0)
+
+- **DLI conversion**: OpenPlantbook mmol light values are daily integrals, so `max_dli`/`min_dli` are now `mmol × 0.001` (mol/m²/d), replacing the old ratio-based ×0.0036 logic. Converted values are clamped to 65 mol/m²/d with a warning.
+- **Plant device lookup**: the uploader finds plant devices through the Plant integration's config entries instead of scanning the device registry (`device_registry.devices` mapping access is deprecated in HA 2026.9). Other integrations' devices with "plant" in their identifiers are no longer matched.
+
+### Fork-only features kept
+
+- Upload-warning UI notifications (`notify_upload_warnings`), stale/missing sensor detection, extra conductivity unit variants, one-off info message, permission/rate-limit tests.
+- Fork tests now mock the new `_plant_devices` lookup instead of the device registry.
+
+### Upgrade notes
+
+- DLI attributes (`max_dli`, `min_dli`) will show different (corrected) values after upgrading. Review any automations that depend on them.
+
 ## [1.6.0.1] — 2026-06-27
 
 ### Added (from upstream v1.6.0)

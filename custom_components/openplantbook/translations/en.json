@@ -1,7 +1,9 @@
 {
     "config": {
         "abort": {
-            "already_configured": "Device is already configured"
+            "already_configured": "Device is already configured",
+            "reauth_successful": "Re-authentication was successful",
+            "reconfigure_successful": "Re-configuration was successful"
         },
         "error": {
             "cannot_connect": "Failed to connect",
@@ -10,6 +12,22 @@
             "unknown": "Unexpected error"
         },
         "step": {
+            "reauth_confirm": {
+                "data": {
+                    "client_id": "Client ID",
+                    "client_secret": "Secret"
+                },
+                "description": "The OpenPlantbook credentials are no longer valid. Log in to [OpenPlantbook]({apikey_url}) and enter your API client id and secret.",
+                "title": "Reauthenticate OpenPlantbook"
+            },
+            "reconfigure": {
+                "data": {
+                    "client_id": "Client ID",
+                    "client_secret": "Secret"
+                },
+                "description": "Log in to [OpenPlantbook]({apikey_url}) and enter your API client id and secret.",
+                "title": "Reconfigure OpenPlantbook"
+            },
             "upload": {
                 "data": {
                     "upload_data": "Anonymously upload plant-sensors' data to OpenPlantbook",
@@ -48,6 +66,50 @@
                 },
                 "description": "More information about:\n* [Plant-sensors data uploading]({sensor_data_url}) \n* [International Common Names]({common_names_url})",
                 "title": "Options"
+            }
+        }
+    },
+    "entity": {
+        "sensor": {
+            "upload_status": {
+                "name": "Upload status",
+                "state": {
+                    "uploaded": "Uploaded",
+                    "nothing_new": "Nothing new",
+                    "failed": "Failed",
+                    "rate_limited": "Rate limited",
+                    "disabled": "Disabled"
+                }
+            },
+            "last_upload": {
+                "name": "Last upload"
+            }
+        },
+        "binary_sensor": {
+            "upload_problem": {
+                "name": "Upload problem"
+            }
+        }
+    },
+    "triggers": {
+        "upload_problem_started": {
+            "name": "Upload problem started",
+            "description": "Triggers when uploading plant-sensor data to OpenPlantbook needs attention: an upload failed, no data has arrived for 3 days, or plants cannot be registered.",
+            "fields": {
+                "for": {
+                    "name": "For",
+                    "description": "How long the problem must last, or be gone, before the trigger fires."
+                }
+            }
+        },
+        "upload_problem_cleared": {
+            "name": "Upload problem cleared",
+            "description": "Triggers when uploading plant-sensor data to OpenPlantbook works again.",
+            "fields": {
+                "for": {
+                    "name": "For",
+                    "description": "How long the problem must last, or be gone, before the trigger fires."
+                }
             }
         }
     }

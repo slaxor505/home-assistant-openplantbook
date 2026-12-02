@@ -9,13 +9,14 @@ from asyncio import timeout as async_timeout
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import aiohttp
 import voluptuous as vol
 from homeassistant import exceptions
 from homeassistant.components.persistent_notification import (
     create as create_notification,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
+from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET, Platform
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -41,12 +42,13 @@ from .const import (
     DATA_COMPONENT,
     DATA_SEARCH_ENTITY,
     DATA_SPECIES_ENTITIES,
+    DLI_SANITY_MAX,
     DOMAIN,
     FLOW_DOWNLOAD_IMAGES,
     FLOW_DOWNLOAD_PATH,
     FLOW_SEND_LANG,
-    MMOL_LUX_RATIO_MAX,
-    MMOL_LUX_RATIO_MIN,
+    IMAGE_EXTENSIONS,
+    MAX_IMAGE_BYTES,
     MMOL_TO_DLI_FACTOR,
     OPB_ATTR_INCLUDES,
     OPB_ATTR_RESULTS,
@@ -55,7 +57,6 @@ from .const import (
     OPB_DISPLAY_PID,
     OPB_INFO_MESSAGE,
     OPB_MAX_DLI,
-    OPB_MAX_LIGHT_LUX,
     OPB_MAX_LIGHT_MMOL,
     OPB_MIN_DLI,
     OPB_MIN_LIGHT_MMOL,
@@ -76,54 +77,55 @@ from .uploader import (
 CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({})}, extra=vol.ALLOW_EXTRA)
 _LOGGER = logging.getLogger(__name__)
 
+PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR]
+
 
 def _enrich_plant_data_with_dli(plant_data: dict) -> None:
-    """Convert OpenPlantbook mmol light values to DLI (mol/d/m²).
+    """Convert OpenPlantbook mmol light values to DLI (mol/m²/d).
 
     Adds max_dli and min_dli attributes to the plant data dict.
 
-    The conversion depends on what the mmol values represent, detected via
-    the mmol/lux ratio:
-    - Ratio 0.02–0.5: mmol encodes PPFD × photoperiod → multiply by 0.0036
-    - Ratio > 0.5: mmol is likely a daily integral in mmol/d/m² → divide by 1000
-    - Ratio < 0.02 or no lux data: use × 0.0036 as default, log a warning
+    OPB mmol values are daily integrals (mmol/m²/d) — a plain mmol→mol unit
+    conversion (MMOL_TO_DLI_FACTOR) yields mol/m²/d (DLI). No ratio-based
+    auto-detection needed; the PPFD x photoperiod interpretation was incorrect.
+
+    The result is clamped to the physical maximum DLI: OPB aggregates loosely
+    validated, multi-source data, so a stray unit mix-up could otherwise yield
+    a biologically impossible threshold.
     """
+    pid = plant_data.get(OPB_DISPLAY_PID, "unknown")
     max_mmol = plant_data.get(OPB_MAX_LIGHT_MMOL)
     min_mmol = plant_data.get(OPB_MIN_LIGHT_MMOL)
-    max_lux = plant_data.get(OPB_MAX_LIGHT_LUX)
-
-    # Determine conversion method via ratio check
-    factor = MMOL_TO_DLI_FACTOR  # default: × 0.0036
-    if max_mmol is not None and max_lux and float(max_lux) > 0:
-        ratio = float(max_mmol) / float(max_lux)
-        if ratio > MMOL_LUX_RATIO_MAX:
-            # mmol values are likely daily integrals in mmol/d/m²
-            factor = 0.001  # / 1000
-            _LOGGER.info(
-                "mmol/lux ratio %.4f for %s is above %.2f — interpreting "
-                "mmol values as daily integrals (DLI = mmol / 1000). "
-                "max_mmol=%s, max_lux=%s",
-                ratio,
-                plant_data.get(OPB_DISPLAY_PID, "unknown"),
-                MMOL_LUX_RATIO_MAX,
-                max_mmol,
-                max_lux,
-            )
-        elif ratio < MMOL_LUX_RATIO_MIN:
-            _LOGGER.warning(
-                "Unusual mmol/lux ratio %.4f for %s (below %.2f). "
-                "DLI thresholds may be inaccurate. max_mmol=%s, max_lux=%s",
-                ratio,
-                plant_data.get(OPB_DISPLAY_PID, "unknown"),
-                MMOL_LUX_RATIO_MIN,
-                max_mmol,
-                max_lux,
-            )
 
     if max_mmol is not None:
-        plant_data[OPB_MAX_DLI] = round(float(max_mmol) * factor, 1)
+        plant_data[OPB_MAX_DLI] = _clamp_dli(
+            round(float(max_mmol) * MMOL_TO_DLI_FACTOR, 1), "max", pid
+        )
     if min_mmol is not None:
-        plant_data[OPB_MIN_DLI] = round(float(min_mmol) * factor, 1)
+        plant_data[OPB_MIN_DLI] = _clamp_dli(
+            round(float(min_mmol) * MMOL_TO_DLI_FACTOR, 1), "min", pid
+        )
+
+
+def _clamp_dli(value: float, bound: str, pid: str) -> float:
+    """Clamp a converted DLI to the physical maximum, warning if exceeded.
+
+    Only an upper guard is applied: terrestrial DLI cannot exceed ~65 mol/m²/d,
+    so a higher value signals suspect OPB data. There is deliberately no lower
+    guard — legitimate deep-shade species have minimums that round toward 0, and
+    clamping those would corrupt valid data.
+    """
+    if value > DLI_SANITY_MAX:
+        _LOGGER.warning(
+            "%s DLI %s mol/m²/d for %s exceeds the plausible maximum %s; "
+            "clamping (check the OpenPlantbook source data)",
+            bound,
+            value,
+            pid,
+            DLI_SANITY_MAX,
+        )
+        return DLI_SANITY_MAX
+    return value
 
 
 def _parse_includes(include: str | None) -> set[str]:
@@ -137,6 +139,69 @@ def _parse_includes(include: str | None) -> set[str]:
     if not include:
         return set()
     return {part.strip() for part in include.split(",") if part.strip()}
+
+
+def _image_filename(url: str) -> str | None:
+    """Return a safe local filename for an image URL, or None if it should not be downloaded."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    # The query string (e.g. ?v=abc123) is ignored so the filename stays stable
+    name = Path(urllib.parse.unquote(parsed.path)).name
+    extension = Path(name).suffix.lower()
+    if extension not in IMAGE_EXTENSIONS:
+        return None
+    stem = slugify(Path(name).stem, separator=" ")
+    if not stem:
+        return None
+    filename = f"{stem}{extension}"
+    raise_if_invalid_filename(filename)
+    return filename
+
+
+async def _read_image(response: aiohttp.ClientResponse) -> bytes | None:
+    """Read an image response, or return None when it is larger than MAX_IMAGE_BYTES."""
+    data = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        data.extend(chunk)
+        if len(data) > MAX_IMAGE_BYTES:
+            return None
+    return bytes(data)
+
+
+async def _fetch_image(websession: aiohttp.ClientSession, url: str) -> bytes | None:
+    """Download an image, or log why not and return None."""
+    try:
+        # A redirect could point at a host on the local network, so it counts as a failure
+        async with (
+            async_timeout(10),
+            websession.get(url, allow_redirects=False) as resp,
+        ):
+            if resp.status != 200:
+                _LOGGER.warning(
+                    "Downloading '%s' failed, status_code=%d", url, resp.status
+                )
+                return None
+            if not resp.content_type.startswith("image/"):
+                _LOGGER.warning(
+                    "Not saving '%s': it is %s, not an image", url, resp.content_type
+                )
+                return None
+            data = await _read_image(resp)
+    except TimeoutError:
+        _LOGGER.warning("Downloading '%s' timed out", url)
+        return None
+    except aiohttp.ClientError as err:
+        _LOGGER.warning("Downloading '%s' failed: %s", url, err)
+        return None
+    if data is None:
+        _LOGGER.warning(
+            "Not saving '%s': it is larger than %d bytes", url, MAX_IMAGE_BYTES
+        )
+    return data
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -247,6 +312,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             extra_params = {}
             if requested_includes:
                 extra_params["include"] = ",".join(sorted(requested_includes))
+            # The cache this request started with; an unload replaces it.
+            species_cache = hass.data[DOMAIN][ATTR_SPECIES]
+            fetched = False
             try:
                 # Optionally pass Home Assistant language to OpenPlantbook API
                 send_lang = entry.options.get(FLOW_SEND_LANG, True)
@@ -265,12 +333,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     plant_data = await hass.data[DOMAIN][
                         ATTR_API
                     ].async_plant_detail_get(species, params=extra_params)
+                fetched = True
             except RateLimitError as err:
                 plant_data = None
                 _LOGGER.warning(
                     "Rate limit reached while fetching data for %s", species
                 )
-                del hass.data[DOMAIN][ATTR_SPECIES][species]
                 raise exceptions.HomeAssistantError(
                     "OpenPlantbook API rate limit exceeded. Please try again later."
                 ) from err
@@ -280,22 +348,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     "Authentication failed while fetching data for %s. Please reconfigure the integration",
                     species,
                 )
-                del hass.data[DOMAIN][ATTR_SPECIES][species]
+                entry.async_start_reauth(hass)
                 raise InvalidAuth("Authentication failed") from err
             except MissingClientIdOrSecret:
                 plant_data = None
                 _LOGGER.exception(
                     "Missing client ID or secret. Please set up the integration again"
                 )
-                del hass.data[DOMAIN][ATTR_SPECIES][species]
                 raise
             finally:
-                # Safety net: if the in-flight sentinel ({}) is still present
-                # (for example an unexpected error escaped the handlers above),
-                # remove it so it doesn't poison the cache and force later calls
-                # to block on the wait-loop until the integration is reloaded.
-                if hass.data[DOMAIN][ATTR_SPECIES].get(species) == {}:
-                    del hass.data[DOMAIN][ATTR_SPECIES][species]
+                # Any error or cancellation, expected or not: drop the in-flight
+                # placeholder, or every later request would wait on it and fail.
+                if not fetched:
+                    species_cache.pop(species, None)
 
             if plant_data:
                 _LOGGER.debug("Got data for %s", species)
@@ -306,21 +371,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 entity_id = async_generate_entity_id(
                     f"{DOMAIN}.{{}}", plant_data[OPB_PID], current_ids={}
                 )
+                filename = None
                 if entry.options.get(FLOW_DOWNLOAD_IMAGES) and plant_data.get(
                     ATTR_IMAGE
                 ):
-                    # Derive the filename from the URL path only, ignoring any
-                    # cache-busting query string (e.g. ...jpg?v=abc123) so the
-                    # saved filename stays stable across refreshes.
-                    filename = slugify(
-                        urllib.parse.unquote(
-                            Path(
-                                urllib.parse.urlparse(plant_data[ATTR_IMAGE]).path
-                            ).name
-                        ),
-                        separator=" ",
-                    ).replace(" jpg", ".jpg")
-                    raise_if_invalid_filename(filename)
+                    filename = _image_filename(plant_data[ATTR_IMAGE])
+                    if filename is None:
+                        _LOGGER.warning(
+                            "Not downloading %s: not an https link to a %s image",
+                            plant_data[ATTR_IMAGE],
+                            "/".join(sorted(IMAGE_EXTENSIONS)),
+                        )
+                if filename is not None:
                     download_path = entry.options.get(FLOW_DOWNLOAD_PATH)
                     if not Path(download_path).is_absolute():
                         download_path = hass.config.path(download_path)
@@ -358,6 +420,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     existing_entity.async_update_data(plant_data)
                 return plant_data
+            # Nothing came back (not found, or the SDK swallowed a network
+            # error): drop the placeholder so the next request tries again.
+            species_cache.pop(species, None)
             return {}
         if OPB_PID not in hass.data[DOMAIN][ATTR_SPECIES][species]:
             # If more than one "get_plant" is triggered for the same species, we wait for up to
@@ -419,6 +484,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "Authentication failed while searching for %s. Please reconfigure the integration",
                 alias,
             )
+            entry.async_start_reauth(hass)
             raise InvalidAuth("Authentication failed") from err
         except MissingClientIdOrSecret:
             _LOGGER.exception(
@@ -482,8 +548,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         if ent_reg.async_get(entity_id) is not None:
                             ent_reg.async_remove(entity_id)
 
+    def _remove_partial_file(path: str) -> None:
+        """Delete a partly written image (runs in executor)."""
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            _LOGGER.debug("Could not remove partial image %s", path)
+
     def _write_file(path: str, data: bytes) -> None:
         """Write binary data to a file (runs in executor)."""
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         with Path(path).open("wb") as fil:
             fil.write(data)
 
@@ -498,23 +572,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "File %s already exists. Will not download again", download_to
             )
             return download_to
-        websession = async_get_clientsession(hass)
+        data = await _fetch_image(async_get_clientsession(hass), url)
+        if data is None:
+            return False
 
-        async with async_timeout(10):
-            resp = await websession.get(url)
-            if resp.status != 200:
-                _LOGGER.warning(
-                    "Downloading '%s' failed, status_code=%d", url, resp.status
-                )
-                return False
-
-        data = await resp.read()
         try:
             await hass.async_add_executor_job(_write_file, download_to, data)
-        except PermissionError:
-            _LOGGER.warning(
-                "Cannot write image to %s due to permission error", download_to
-            )
+        except OSError as err:
+            # PermissionError, a full disk, a read-only folder...: keep the
+            # remote image URL and still create the species entity.
+            _LOGGER.warning("Cannot write image to %s: %s", download_to, err)
+            await hass.async_add_executor_job(_remove_partial_file, download_to)
             return False
 
         _LOGGER.debug("Downloading of %s done", url)
@@ -522,6 +590,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Setup upload schedule
     await async_setup_upload_schedule(hass, entry)
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # Setup optionFlow updates listener
     entry.async_on_unload(entry.add_update_listener(config_update_listener))
 
@@ -569,6 +638,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     _LOGGER.debug("Unloading %s", DOMAIN)
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     _LOGGER.debug("Removing cache")
     await hass.services.async_call(
         domain=DOMAIN,

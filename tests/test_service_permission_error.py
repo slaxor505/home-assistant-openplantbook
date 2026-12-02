@@ -1,11 +1,11 @@
+import errno
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.openplantbook import InvalidAuth, async_setup_entry
+from custom_components.openplantbook import InvalidAuth
 from custom_components.openplantbook.const import (
     ATTR_IMAGE,
     ATTR_SPECIES,
@@ -16,6 +16,8 @@ from custom_components.openplantbook.const import (
     OPB_PID,
     OPB_SERVICE_GET,
 )
+
+from .ha_common import AiohttpClientMocker, MockConfigEntry
 
 
 @pytest.mark.asyncio
@@ -32,7 +34,7 @@ async def test_get_service_handles_permission_error_from_api(hass):
             options={},
         )
         entry.add_to_hass(hass)
-        assert await async_setup_entry(hass, entry)
+        assert await hass.config_entries.async_setup(entry.entry_id)
 
     with pytest.raises(InvalidAuth):
         await hass.services.async_call(
@@ -46,7 +48,18 @@ async def test_get_service_handles_permission_error_from_api(hass):
 
 
 @pytest.mark.asyncio
-async def test_get_service_handles_permission_error_when_writing_image(hass, tmp_path):
+@pytest.mark.parametrize(
+    "write_error",
+    [
+        PermissionError("no permission"),
+        OSError(errno.ENOSPC, "No space left on device"),
+    ],
+    ids=["permission", "disk_full"],
+)
+async def test_get_service_handles_permission_error_when_writing_image(
+    hass, tmp_path, aioclient_mock: AiohttpClientMocker, write_error
+):
+    """A failed image write keeps the remote URL, removes the partial file and still creates the entity."""
     plant_data = {
         OPB_PID: "capsicum annuum",
         OPB_DISPLAY_PID: "Capsicum annuum",
@@ -56,28 +69,29 @@ async def test_get_service_handles_permission_error_when_writing_image(hass, tmp
     api = AsyncMock()
     api.async_plant_detail_get = AsyncMock(return_value=plant_data)
 
-    websession = Mock()
-    resp = Mock()
-    resp.status = 200
-    resp.read = AsyncMock(return_value=b"image")
-    websession.get = AsyncMock(return_value=resp)
+    aioclient_mock.get(
+        "https://example.com/capsicum.jpg",
+        content=b"image",
+        headers={"Content-Type": "image/jpeg"},
+    )
 
     # The integration writes images via Path.open(), so patch that (not the
     # built-in open). Only fail the image write itself, letting unrelated
     # Path.open() calls during setup work normally.
     real_path_open = Path.open
+    write_attempts = []
 
     def fake_path_open(self, *args, **kwargs):
         if str(self).endswith("capsicum.jpg"):
-            raise PermissionError("no permission")
+            write_attempts.append(str(self))
+            # Leave a partial file behind, like a write that fails midway
+            with real_path_open(self, "wb") as partial:
+                partial.write(b"par")
+            raise write_error
         return real_path_open(self, *args, **kwargs)
 
     with (
         patch("custom_components.openplantbook.OpenPlantBookApi", return_value=api),
-        patch(
-            "custom_components.openplantbook.async_get_clientsession",
-            return_value=websession,
-        ),
         patch("custom_components.openplantbook.Path.open", new=fake_path_open),
     ):
         entry = MockConfigEntry(
@@ -89,7 +103,7 @@ async def test_get_service_handles_permission_error_when_writing_image(hass, tmp
             },
         )
         entry.add_to_hass(hass)
-        assert await async_setup_entry(hass, entry)
+        assert await hass.config_entries.async_setup(entry.entry_id)
 
         response = await hass.services.async_call(
             DOMAIN,
@@ -103,3 +117,5 @@ async def test_get_service_handles_permission_error_when_writing_image(hass, tmp
     state = hass.states.get("openplantbook.capsicum_annuum")
     assert state is not None
     assert state.attributes[ATTR_IMAGE] == "https://example.com/capsicum.jpg"
+    assert write_attempts == [str(tmp_path / "capsicum.jpg")]
+    assert not (tmp_path / "capsicum.jpg").exists()
