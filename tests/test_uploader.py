@@ -499,7 +499,98 @@ async def test_async_setup_upload_schedule_random_time():
     assert kwargs["minute"] == 1
     assert kwargs["second"] == 1
     assert hass.data[DOMAIN]["remove_upload_listener"] == remove_listener
-    entry.async_on_unload.assert_called_once_with(remove_listener)
+    entry.async_on_unload.assert_any_call(remove_listener)
+    entry.async_on_unload.assert_any_call(async_call_later_mock.return_value)
+
+
+def _schedule_entry(upload: bool) -> Mock:
+    entry = Mock()
+    entry.options = {uploader.FLOW_UPLOAD_DATA: upload}
+    entry.entry_id = "entry-id"
+    entry.async_on_unload = Mock()
+    return entry
+
+
+@pytest.mark.asyncio
+async def test_disabling_upload_cancels_both_timers():
+    """Turning uploads off stops the after-start timer as well as the daily one."""
+    hass = Mock()
+    hass.data = {DOMAIN: {}}
+    entry = _schedule_entry(upload=True)
+    cancel_startup, cancel_daily = Mock(), Mock()
+
+    with (
+        patch(
+            "custom_components.openplantbook.uploader.async_call_later",
+            return_value=cancel_startup,
+        ),
+        patch(
+            "custom_components.openplantbook.uploader.async_track_time_change",
+            return_value=cancel_daily,
+        ),
+    ):
+        await uploader.async_setup_upload_schedule(hass, entry)
+        entry.options = {uploader.FLOW_UPLOAD_DATA: False}
+        await uploader.async_setup_upload_schedule(hass, entry)
+
+    cancel_startup.assert_called_once()
+    cancel_daily.assert_called_once()
+    assert hass.data[DOMAIN]["remove_upload_startup"] is None
+    assert hass.data[DOMAIN]["remove_upload_listener"] is None
+
+
+@pytest.mark.asyncio
+async def test_saving_options_again_does_not_duplicate_timers():
+    """Re-running the schedule setup with uploads on replaces the old timers."""
+    hass = Mock()
+    hass.data = {DOMAIN: {}}
+    entry = _schedule_entry(upload=True)
+    first_startup, first_daily = Mock(), Mock()
+    second_startup, second_daily = Mock(), Mock()
+
+    with (
+        patch(
+            "custom_components.openplantbook.uploader.async_call_later",
+            side_effect=[first_startup, second_startup],
+        ),
+        patch(
+            "custom_components.openplantbook.uploader.async_track_time_change",
+            side_effect=[first_daily, second_daily],
+        ),
+    ):
+        await uploader.async_setup_upload_schedule(hass, entry)
+        await uploader.async_setup_upload_schedule(hass, entry)
+
+    first_startup.assert_called_once()
+    first_daily.assert_called_once()
+    second_startup.assert_not_called()
+    second_daily.assert_not_called()
+    assert hass.data[DOMAIN]["remove_upload_listener"] is second_daily
+
+
+@pytest.mark.asyncio
+async def test_scheduled_run_skips_when_upload_turned_off():
+    """A timer that fires after uploads were disabled does not upload."""
+    hass = Mock()
+    hass.data = {DOMAIN: {}}
+    entry = _schedule_entry(upload=True)
+
+    with (
+        patch("custom_components.openplantbook.uploader.async_call_later"),
+        patch(
+            "custom_components.openplantbook.uploader.async_track_time_change"
+        ) as track_mock,
+        patch(
+            "custom_components.openplantbook.uploader.plant_data_upload",
+            new=AsyncMock(),
+        ) as upload_mock,
+    ):
+        await uploader.async_setup_upload_schedule(hass, entry)
+        upload_data = track_mock.call_args[0][1]
+        entry.options = {uploader.FLOW_UPLOAD_DATA: False}
+        await upload_data(dt_util.now(dt.UTC))
+
+    upload_mock.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1238,3 +1329,153 @@ async def test_notification_missing_sensor_data_enabled(mock_upload_env, caplog)
     assert "sensor.moisture" in notification_data["message"]
     assert "OPB Cloud latest data:" in notification_data["message"]
     assert ".654321" not in notification_data["message"]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_latest_data_skips_only_that_plant(mock_upload_env, caplog):
+    """A bad latest_data timestamp fails one plant; the run carries on."""
+    caplog.set_level(logging.WARNING)
+    env = mock_upload_env
+
+    second = Mock(name_by_user=None, id="device_2", model="Plant Model")
+    second.name = "Second Plant"
+    second_entity = Mock(domain="plant", entity_id="plant.second")
+
+    plant_state = Mock()
+    plant_state.attributes = {"species_original": "capsicum annuum"}
+
+    async def executor(func, *args, **kwargs):
+        if func is uploader.get_last_state_changes:
+            return {args[2]: [plant_state]}
+        return {}
+
+    env.recorder.async_add_executor_job = AsyncMock(side_effect=executor)
+    env.api_mock.async_plant_instance_register.side_effect = [
+        [{"id": "opb_1", "latest_data": "not-a-date"}],
+        [{"id": "opb_2", "latest_data": None}],
+    ]
+
+    def entries_for_device(_reg, device_id):
+        return (
+            [env.plant_entity_entry] if device_id == env.device.id else [second_entity]
+        )
+
+    with (
+        patch(
+            "custom_components.openplantbook.uploader._plant_devices",
+            return_value=[env.device, second],
+        ),
+        patch(
+            "custom_components.openplantbook.uploader.entity_registry.async_entries_for_device",
+            side_effect=entries_for_device,
+        ),
+        patch("custom_components.openplantbook.uploader.announce_run") as announce_mock,
+    ):
+        await plant_data_upload(
+            env.hass, Mock(options={}, data={CONF_CLIENT_ID: "client"})
+        )
+
+    assert env.api_mock.async_plant_instance_register.await_count == 2
+    assert "Unreadable latest_data" in caplog.text
+    run = announce_mock.call_args[0][1]
+    assert set(run.failed_plants) == {env.device.id}
+    assert run.registered_plants == {"device_2"}
+
+
+@pytest.mark.asyncio
+async def test_plants_with_the_same_name_get_separate_warning_groups(mock_upload_env):
+    """Two plants both called 'Fern' are listed separately, each with its own cloud date."""
+    env = mock_upload_env
+    now = datetime(2026, 2, 2, tzinfo=dt.UTC)
+
+    fern_1 = Mock(name_by_user="Fern", id="fern_1", model="m")
+    fern_2 = Mock(name_by_user="Fern", id="fern_2", model="m")
+    plant_entities = {
+        "fern_1": Mock(domain="plant", entity_id="plant.fern_1"),
+        "fern_2": Mock(domain="plant", entity_id="plant.fern_2"),
+    }
+    sensors = {}
+    for dev_id in plant_entities:
+        sensors[dev_id] = Mock(
+            domain="sensor",
+            entity_id=f"sensor.{dev_id}_temp",
+            original_device_class="temperature",
+        )
+
+    plant_state = Mock()
+    plant_state.attributes = {"species_original": "capsicum annuum"}
+    stale = Mock(state="20", last_updated=now - timedelta(days=5))
+
+    async def executor(func, *args, **kwargs):
+        if func is uploader.get_last_state_changes:
+            entity_id = args[2]
+            return {
+                entity_id: [plant_state if entity_id.startswith("plant.") else stale]
+            }
+        return {}
+
+    env.recorder.async_add_executor_job = AsyncMock(side_effect=executor)
+    env.api_mock.async_plant_instance_register.side_effect = [
+        [{"id": "opb_1", "latest_data": (now - timedelta(days=1)).isoformat()}],
+        [{"id": "opb_2", "latest_data": (now - timedelta(days=2)).isoformat()}],
+    ]
+
+    with (
+        patch(
+            "custom_components.openplantbook.uploader._plant_devices",
+            return_value=[fern_1, fern_2],
+        ),
+        patch(
+            "custom_components.openplantbook.uploader.entity_registry.async_entries_for_device",
+            side_effect=lambda _reg, dev_id: [plant_entities[dev_id], sensors[dev_id]],
+        ),
+        patch("homeassistant.util.dt.now", return_value=now),
+    ):
+        await plant_data_upload(
+            env.hass,
+            Mock(options={FLOW_NOTIFY_WARNINGS: True}, data={CONF_CLIENT_ID: "client"}),
+        )
+
+    message = next(
+        c[0][2]["message"]
+        for c in env.hass.services.async_call.call_args_list
+        if c[0][2].get("notification_id") == "openplantbook_sensor_data_warnings"
+    )
+    assert message.count("- Fern •") == 2
+    assert "(1 days ago)" in message
+    assert "(2 days ago)" in message
+
+
+@pytest.mark.asyncio
+async def test_no_never_uploaded_warning_when_every_registration_fails(
+    mock_upload_env, caplog
+):
+    """A Sunday outage is not reported as 'never uploaded'."""
+    caplog.set_level(logging.WARNING)
+    env = mock_upload_env
+
+    plant_state = Mock()
+    plant_state.attributes = {"species_original": "capsicum annuum"}
+    env.recorder.async_add_executor_job = AsyncMock(
+        return_value={"plant.my_plant": [plant_state]}
+    )
+    env.api_mock.async_plant_instance_register.return_value = None
+
+    sunday = datetime(2026, 1, 25, tzinfo=dt.UTC)
+    with (
+        patch(
+            "custom_components.openplantbook.uploader.entity_registry.async_entries_for_device",
+            return_value=[env.plant_entity_entry],
+        ),
+        patch("homeassistant.util.dt.now", return_value=sunday),
+    ):
+        await plant_data_upload(
+            env.hass,
+            Mock(options={FLOW_NOTIFY_WARNINGS: True}, data={CONF_CLIENT_ID: "client"}),
+        )
+
+    assert "never been uploaded" not in caplog.text
+    assert not any(
+        c[0][2].get("notification_id") == "openplantbook_never_uploaded"
+        for c in env.hass.services.async_call.call_args_list
+    )

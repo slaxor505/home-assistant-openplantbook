@@ -1,3 +1,4 @@
+import errno
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -47,9 +48,18 @@ async def test_get_service_handles_permission_error_from_api(hass):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write_error",
+    [
+        PermissionError("no permission"),
+        OSError(errno.ENOSPC, "No space left on device"),
+    ],
+    ids=["permission", "disk_full"],
+)
 async def test_get_service_handles_permission_error_when_writing_image(
-    hass, tmp_path, aioclient_mock: AiohttpClientMocker
+    hass, tmp_path, aioclient_mock: AiohttpClientMocker, write_error
 ):
+    """A failed image write keeps the remote URL, removes the partial file and still creates the entity."""
     plant_data = {
         OPB_PID: "capsicum annuum",
         OPB_DISPLAY_PID: "Capsicum annuum",
@@ -69,10 +79,15 @@ async def test_get_service_handles_permission_error_when_writing_image(
     # built-in open). Only fail the image write itself, letting unrelated
     # Path.open() calls during setup work normally.
     real_path_open = Path.open
+    write_attempts = []
 
     def fake_path_open(self, *args, **kwargs):
         if str(self).endswith("capsicum.jpg"):
-            raise PermissionError("no permission")
+            write_attempts.append(str(self))
+            # Leave a partial file behind, like a write that fails midway
+            with real_path_open(self, "wb") as partial:
+                partial.write(b"par")
+            raise write_error
         return real_path_open(self, *args, **kwargs)
 
     with (
@@ -102,3 +117,5 @@ async def test_get_service_handles_permission_error_when_writing_image(
     state = hass.states.get("openplantbook.capsicum_annuum")
     assert state is not None
     assert state.attributes[ATTR_IMAGE] == "https://example.com/capsicum.jpg"
+    assert write_attempts == [str(tmp_path / "capsicum.jpg")]
+    assert not (tmp_path / "capsicum.jpg").exists()

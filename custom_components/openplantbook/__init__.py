@@ -420,6 +420,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 else:
                     existing_entity.async_update_data(plant_data)
                 return plant_data
+            # Nothing came back (not found, or the SDK swallowed a network
+            # error): drop the placeholder so the next request tries again.
+            species_cache.pop(species, None)
             return {}
         if OPB_PID not in hass.data[DOMAIN][ATTR_SPECIES][species]:
             # If more than one "get_plant" is triggered for the same species, we wait for up to
@@ -545,6 +548,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         if ent_reg.async_get(entity_id) is not None:
                             ent_reg.async_remove(entity_id)
 
+    def _remove_partial_file(path: str) -> None:
+        """Delete a partly written image (runs in executor)."""
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            _LOGGER.debug("Could not remove partial image %s", path)
+
     def _write_file(path: str, data: bytes) -> None:
         """Write binary data to a file (runs in executor)."""
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -568,10 +578,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         try:
             await hass.async_add_executor_job(_write_file, download_to, data)
-        except PermissionError:
-            _LOGGER.warning(
-                "Cannot write image to %s due to permission error", download_to
-            )
+        except OSError as err:
+            # PermissionError, a full disk, a read-only folder...: keep the
+            # remote image URL and still create the species entity.
+            _LOGGER.warning("Cannot write image to %s: %s", download_to, err)
+            await hass.async_add_executor_job(_remove_partial_file, download_to)
             return False
 
         _LOGGER.debug("Downloading of %s done", url)

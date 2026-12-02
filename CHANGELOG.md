@@ -16,6 +16,15 @@
 - Fork tests updated for the new upload entities (account ID on the entry), HA's standard config-entry setup, and the new image download.
 - Version `1.8.2.1-beta1`. Minimum Home Assistant stays **2025.8** (upstream's next release will require 2026.8; this fork has not adopted that yet).
 
+### Fixed (from Codex review)
+
+- **Uploads stop when turned off**: disabling uploads now also cancels the 4-hour after-start timer, saving options no longer stacks a second daily timer, and a timer that still fires skips the upload when the option is off. (Also present upstream.)
+- **`get` after an empty answer**: when OpenPlantbook returns nothing, the in-flight placeholder is removed, so the next request reaches the API instead of timing out. (Regression from this merge; upstream was fine.)
+- **Unreadable `latest_data`**: a malformed timestamp from OpenPlantbook now fails only that plant (shown on the Upload problem sensor) instead of aborting the whole upload run. (Also present upstream.)
+- **Image save errors**: any file-system error (e.g. disk full), not only permission errors, keeps the remote image URL, removes the partial file and still creates the species entity. (Also present upstream.)
+- **Same-named plants**: sensor warnings are grouped per device, so two plants called the same name are listed separately with their own cloud timestamps.
+- **"Never Uploaded" false alarm**: no longer sent on Sundays when every plant failed to register (e.g. an API outage or bad credentials); it now needs OpenPlantbook to confirm the plants have no upload history.
+
 ### Fork-only features kept
 
 - Sensor monitoring notifications (`notify_upload_warnings`), stale/missing sensor detection, "No Recent Upload" / "Never Uploaded" notifications, extra conductivity units, one-off info message, `image PermissionError` handling, repository identity and the `OpenPlantbook-FE` HACS name.

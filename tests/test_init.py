@@ -445,18 +445,25 @@ class TestGetPlantServiceErrors:
         init_integration: MockConfigEntry,
         mock_openplantbook_api: MagicMock,
     ) -> None:
-        """Test get plant returns empty dict when plant not found."""
+        """Test get plant returns empty dict when plant not found.
+
+        The empty result must not leave the in-flight placeholder behind: the
+        next request has to reach the API again, not wait on it and time out.
+        """
         mock_openplantbook_api.async_plant_detail_get = AsyncMock(return_value=None)
 
-        result = await hass.services.async_call(
-            DOMAIN,
-            OPB_SERVICE_GET,
-            {"species": "unknown_plant"},
-            blocking=True,
-            return_response=True,
-        )
+        for _ in range(2):
+            result = await hass.services.async_call(
+                DOMAIN,
+                OPB_SERVICE_GET,
+                {"species": "unknown_plant"},
+                blocking=True,
+                return_response=True,
+            )
+            assert result == {}
 
-        assert result == {}
+        assert mock_openplantbook_api.async_plant_detail_get.await_count == 2
+        assert "unknown_plant" not in hass.data[DOMAIN][ATTR_SPECIES]
 
 
 class TestParseIncludes:

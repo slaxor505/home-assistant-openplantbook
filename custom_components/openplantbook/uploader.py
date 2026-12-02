@@ -158,15 +158,20 @@ def get_supported_state_value(state) -> tuple:
 
 def _register_plant_sensor_warning(
     warning_dict: dict[str, dict[str, Any]],
-    plant_name: str,
+    device_id: str,
+    plant_name: str | None,
     opb_latest: datetime | None,
     opb_age: timedelta | None,
     sensor_line: str,
 ) -> None:
-    """Add a sensor warning line to the grouped warning dict for a plant."""
+    """Add a sensor warning line to the grouped warning dict for a plant.
+
+    Grouped by device id, so two plants with the same name stay separate.
+    """
     plant_warning = warning_dict.setdefault(
-        plant_name,
+        device_id,
         {
+            "name": plant_name,
             "opb_latest": opb_latest,
             "opb_age": opb_age,
             "sensors": [],
@@ -194,6 +199,16 @@ async def _warn_and_notify(
                 "notification_id": notification_id,
             },
         )
+
+
+def _parse_latest_data(value: str | None) -> datetime | None:
+    """OpenPlantbook's latest_data as UTC, None if empty; ValueError if unreadable."""
+    if not value:
+        return None
+    parsed = dt_util.parse_datetime(value)
+    if parsed is None:
+        raise ValueError(f"Unreadable latest_data: {value!r}")
+    return parsed.astimezone(dt.UTC)
 
 
 def _device_name(device: device_registry.DeviceEntry) -> str | None:
@@ -437,15 +452,12 @@ async def _plant_data_upload(
         try:
             # Get OpenPlantbook generated ID for the Plant-instance
             custom_id = res[0]["id"]
-            # Keep track of the latest upload info to use in the warning logic
-            latest_data_opb_response = res[0].get("latest_data")
-            if latest_data_opb_response:
-                latest_data_opb_response = dt_util.parse_datetime(
-                    latest_data_opb_response
-                ).astimezone(dt.UTC)
-                opb_data_age = now_utc - latest_data_opb_response
-            else:
-                opb_data_age = None
+            # Keep track of the latest upload info to use in the warning logic.
+            # An unreadable value raises ValueError: only this plant is skipped.
+            latest_data_opb_response = _parse_latest_data(res[0].get("latest_data"))
+            opb_data_age = (
+                now_utc - latest_data_opb_response if latest_data_opb_response else None
+            )
 
         except (KeyError, IndexError, TypeError, ValueError):
             _LOGGER.exception(
@@ -637,6 +649,7 @@ async def _plant_data_upload(
 
                             _register_plant_sensor_warning(
                                 stale_sensor_warning_msgs,
+                                i.id,
                                 _device_name(i),
                                 latest_data_opb_response,
                                 opb_data_age,
@@ -657,6 +670,7 @@ async def _plant_data_upload(
                     if entry.options.get(FLOW_NOTIFY_WARNINGS, False):
                         _register_plant_sensor_warning(
                             missing_sensor_warning_msgs,
+                            i.id,
                             _device_name(i),
                             latest_data_opb_response,
                             opb_data_age,
@@ -686,11 +700,13 @@ async def _plant_data_upload(
 
         def format_grouped_warnings(groups: dict[str, dict[str, Any]]) -> str:
             lines: list[str] = []
-            for plant_name, warning in groups.items():
+            for warning in groups.values():
                 opb_latest = format_opb_latest(
                     warning.get("opb_latest"), warning.get("opb_age")
                 )
-                lines.append(f"- {plant_name} • OPB Cloud latest data: {opb_latest}")
+                lines.append(
+                    f"- {warning.get('name')} • OPB Cloud latest data: {opb_latest}"
+                )
                 for sensor_line in warning.get("sensors", []):
                     lines.append(f"  - {sensor_line}")
             return "\n".join(lines)
@@ -758,24 +774,39 @@ async def _plant_data_upload(
                 "OpenPlantbook: No Recent Upload",
                 "openplantbook_no_recent_upload",
             )
-    else:
-        # no latest_data in the OPB API indicates that the data has never been uploaded successfully for the plant
-        if now_utc.weekday() == 6:
-            warning_msg = (
-                "Plants sensors data has never been uploaded successfully. "
-                "This may indicate a problem with Plant sensors or this integration. "
-                "Please enable OpenPlantbook integration's debug logging for more information. "
-                "You may report this issue via GitHub or support@plantbook.io attaching the debug log if you believe it is a bug."
-            )
-            await _warn_and_notify(
-                hass,
-                entry,
-                warning_msg,
-                "OpenPlantbook: Never Uploaded",
-                "openplantbook_never_uploaded",
-            )
+    # Plants registered fine, and none has latest_data in OPB: their data has
+    # never been uploaded. (No registered plants = an outage or no plants,
+    # which says nothing about upload history.)
+    elif tally.registered_plants and now_utc.weekday() == 6:
+        warning_msg = (
+            "Plants sensors data has never been uploaded successfully. "
+            "This may indicate a problem with Plant sensors or this integration. "
+            "Please enable OpenPlantbook integration's debug logging for more information. "
+            "You may report this issue via GitHub or support@plantbook.io attaching the debug log if you believe it is a bug."
+        )
+        await _warn_and_notify(
+            hass,
+            entry,
+            warning_msg,
+            "OpenPlantbook: Never Uploaded",
+            "openplantbook_never_uploaded",
+        )
 
     return None
+
+
+UPLOAD_STARTUP_TIMER = "remove_upload_startup"
+UPLOAD_DAILY_TIMER = "remove_upload_listener"
+
+
+@callback
+def _cancel_upload_schedule(hass: HomeAssistant) -> None:
+    """Cancel the after-start and the daily upload timers, if any."""
+    domain_data = hass.data.get(DOMAIN, {})
+    for key in (UPLOAD_STARTUP_TIMER, UPLOAD_DAILY_TIMER):
+        if cancel := domain_data.get(key):
+            cancel()
+            domain_data[key] = None
 
 
 async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -785,6 +816,10 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
 
     async def upload_data(now: datetime) -> None:
         # now = dt_util.as_local(now)
+        # A timer can still fire after uploads were turned off; never upload then
+        if not entry.options.get(FLOW_UPLOAD_DATA):
+            _LOGGER.debug("Plant-sensors data upload is disabled; skipping run")
+            return
         _LOGGER.info("Plant-sensors data upload initiated")
         try:
             await plant_data_upload(hass, entry)
@@ -792,6 +827,10 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
             _LOGGER.warning(
                 "Rate limit reached during scheduled upload; skipping until next scheduled run"
             )
+
+    # Options can change while timers are running: start from a clean slate so
+    # disabling stops every timer and re-enabling never adds a second one.
+    _cancel_upload_schedule(hass)
 
     # Check if upload is enabled via OptionFlow
     upload_sensors = entry.options.get(FLOW_UPLOAD_DATA)
@@ -802,7 +841,7 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
         def start_schedule(_event: Event | None = None) -> None:
             """Start the send schedule after the started event."""
             # Wait UPLOAD_WAIT_AFTER_RESTART min after started to upload 1st batch
-            async_call_later(
+            remove_upload_startup = async_call_later(
                 hass,
                 UPLOAD_WAIT_AFTER_RESTART,
                 HassJob(
@@ -811,6 +850,8 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
                     cancel_on_shutdown=True,
                 ),
             )
+            hass.data[DOMAIN][UPLOAD_STARTUP_TIMER] = remove_upload_startup
+            entry.async_on_unload(remove_upload_startup)
 
             # Daily upload at a randomized time (stable per config entry)
             random_seconds = random.Random(entry.entry_id).randrange(
@@ -832,7 +873,7 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
                 minute=minute,
                 second=second,
             )
-            hass.data[DOMAIN]["remove_upload_listener"] = remove_upload_listener
+            hass.data[DOMAIN][UPLOAD_DAILY_TIMER] = remove_upload_listener
             entry.async_on_unload(remove_upload_listener)
 
         start_schedule(None)
@@ -840,10 +881,6 @@ async def async_setup_upload_schedule(hass: HomeAssistant, entry: ConfigEntry) -
 
     else:
         _LOGGER.info("Plant-sensors data upload schedule is disabled")
-
-        if hass.data[DOMAIN].get("remove_upload_listener"):
-            hass.data[DOMAIN]["remove_upload_listener"]()
-            hass.data[DOMAIN]["remove_upload_listener"] = None
 
     announce_schedule(hass)
 
