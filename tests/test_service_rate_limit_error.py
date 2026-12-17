@@ -4,9 +4,7 @@ import pytest
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
 from homeassistant.exceptions import HomeAssistantError
 from openplantbook_sdk.sdk import RateLimitError
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.openplantbook import async_setup_entry
 from custom_components.openplantbook.const import (
     ATTR_ALIAS,
     ATTR_SPECIES,
@@ -15,6 +13,8 @@ from custom_components.openplantbook.const import (
     OPB_SERVICE_SEARCH,
     OPB_SERVICE_UPLOAD,
 )
+
+from .ha_common import MockConfigEntry
 
 
 @pytest.mark.asyncio
@@ -29,7 +29,7 @@ async def test_get_service_handles_rate_limit_error(hass):
             options={},
         )
         entry.add_to_hass(hass)
-        assert await async_setup_entry(hass, entry)
+        assert await hass.config_entries.async_setup(entry.entry_id)
 
     with pytest.raises(HomeAssistantError):
         await hass.services.async_call(
@@ -54,7 +54,7 @@ async def test_search_service_handles_rate_limit_error(hass):
             options={},
         )
         entry.add_to_hass(hass)
-        assert await async_setup_entry(hass, entry)
+        assert await hass.config_entries.async_setup(entry.entry_id)
 
     with pytest.raises(HomeAssistantError):
         await hass.services.async_call(
@@ -82,7 +82,7 @@ async def test_upload_service_handles_rate_limit_error(hass):
             options={},
         )
         entry.add_to_hass(hass)
-        assert await async_setup_entry(hass, entry)
+        assert await hass.config_entries.async_setup(entry.entry_id)
 
         with pytest.raises(HomeAssistantError):
             await hass.services.async_call(

@@ -2,9 +2,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.const import CONF_CLIENT_ID, CONF_CLIENT_SECRET
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.openplantbook import async_setup_entry
 from custom_components.openplantbook.const import (
     ATTR_SPECIES,
     DOMAIN,
@@ -12,6 +10,8 @@ from custom_components.openplantbook.const import (
     OPB_PID,
     OPB_SERVICE_GET,
 )
+
+from .ha_common import MockConfigEntry
 
 
 @pytest.mark.asyncio
@@ -39,7 +39,7 @@ async def test_get_clears_inflight_sentinel_on_unexpected_error(hass):
             options={},
         )
         entry.add_to_hass(hass)
-        assert await async_setup_entry(hass, entry)
+        assert await hass.config_entries.async_setup(entry.entry_id)
 
         with pytest.raises(RuntimeError):
             await hass.services.async_call(
