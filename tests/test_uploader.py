@@ -452,6 +452,30 @@ async def test_plant_devices_selects_plant_integration_devices(
     assert {d.id for d in _plant_devices(hass)} == {plant.id, renamed.id}
 
 
+async def test_plant_devices_skips_the_plant_summary(hass: HomeAssistant) -> None:
+    """Plant Monitor's "Plant summary" service device is not a plant."""
+    device_reg = dr.async_get(hass)
+
+    plant_entry = MockConfigEntry(domain=PLANT_DOMAIN)
+    plant_entry.add_to_hass(hass)
+    plant = device_reg.async_get_or_create(
+        config_entry_id=plant_entry.entry_id,
+        identifiers={(PLANT_DOMAIN, plant_entry.entry_id)},
+        name="Monstera",
+    )
+
+    summary_entry = MockConfigEntry(domain=PLANT_DOMAIN, unique_id="plant_summary")
+    summary_entry.add_to_hass(hass)
+    device_reg.async_get_or_create(
+        config_entry_id=summary_entry.entry_id,
+        identifiers={(PLANT_DOMAIN, summary_entry.entry_id)},
+        name="Plant summary",
+        entry_type=dr.DeviceEntryType.SERVICE,
+    )
+
+    assert [d.id for d in _plant_devices(hass)] == [plant.id]
+
+
 def test_device_name_prefers_the_users_name() -> None:
     """Warnings and upload entities show a renamed plant under its new name."""
     device = Mock(name_by_user=None)

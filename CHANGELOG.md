@@ -25,6 +25,10 @@
 - **Same-named plants**: sensor warnings are grouped per device, so two plants called the same name are listed separately with their own cloud timestamps.
 - **"Never Uploaded" false alarm**: no longer sent on Sundays when every plant failed to register (e.g. an API outage or bad credentials); it now needs OpenPlantbook to confirm the plants have no upload history.
 
+### Fixed
+
+- **Plant summary device**: the "Plant summary" device that Plant Monitor 2026.12 adds is no longer treated as a plant, so uploads stop logging "Config-state is not found for Plant-device Plant summary" on every run. (Also present upstream.)
+
 ### Fork-only features kept
 
 - Sensor monitoring notifications (`notify_upload_warnings`), stale/missing sensor detection, "No Recent Upload" / "Never Uploaded" notifications, extra conductivity units, one-off info message, `image PermissionError` handling, repository identity and the `OpenPlantbook-FE` HACS name.
