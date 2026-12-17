@@ -143,7 +143,11 @@ def get_supported_state_value(state) -> tuple:
 
 
 def _plant_devices(hass: HomeAssistant) -> list[device_registry.DeviceEntry]:
-    """Return the plant integration's devices that the user has not renamed."""
+    """Return the plant integration's devices that the user has not renamed.
+
+    Service devices, such as the "Plant summary" that Plant Monitor 2026.12
+    adds, are not plants and are left out.
+    """
     device_reg = device_registry.async_get(hass)
     return [
         device
@@ -152,6 +156,7 @@ def _plant_devices(hass: HomeAssistant) -> list[device_registry.DeviceEntry]:
             device_reg, entry.entry_id
         )
         if device.name_by_user is None
+        and device.entry_type is not device_registry.DeviceEntryType.SERVICE
     ]
 
 
